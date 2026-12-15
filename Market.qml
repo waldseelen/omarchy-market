@@ -60,9 +60,7 @@ Item {
   property var pendingPlugin: null
   property var pendingManagedPlugin: null
   property string pendingAction: ""
-  property string pendingValidatedAction: ""
-  property string pendingValidatedPluginId: ""
-  property var pendingRevalidatedPlugin: null
+  property var pendingValidatedOperation: null
   property string pendingUpdateLocalCommit: ""
   property string pendingUpdateRemoteCommit: ""
   property string installingPluginId: ""
@@ -244,6 +242,8 @@ Item {
     root.pendingPlugin = null
     root.pendingManagedPlugin = null
     root.pendingAction = ""
+    root.pendingUpdateLocalCommit = ""
+    root.pendingUpdateRemoteCommit = ""
     root.opened = false
   }
 
@@ -888,8 +888,13 @@ Item {
     } else pendingInstallTimer.restart()
   }
 
+  function updateCommitPairIsValid(localCommit, remoteCommit) {
+    var commitId = /^[0-9a-f]{40}([0-9a-f]{24})?$/
+    return commitId.test(localCommit) && commitId.test(remoteCommit) && localCommit !== remoteCommit
+  }
+
   function requestManagementAction(action, plugin) {
-    if (root.operationRunning || !root.installedRequestParsed || !plugin
+    if (root.operationRunning || root.pendingValidatedOperation || !root.installedRequestParsed || !plugin
         || !MarketplaceModel.pluginIdIsSafe(plugin.pluginId)) return
     if (plugin.pluginId === "waldseelen.market") {
       root.statusMessage = "Manage the running marketplace itself from the command line."
@@ -903,9 +908,15 @@ Item {
       root.statusMessage = "Remove the active bar from the command line."
       return
     }
-    if (action === "update" && plugin.active) {
-      root.statusMessage = "Update the active bar from the command line."
-      return
+    if (action === "update") {
+      if (plugin.active) {
+        root.statusMessage = "Update the active bar from the command line."
+        return
+      }
+      if (!root.updateCommitPairIsValid(plugin.localCommit, plugin.remoteCommit)) {
+        root.statusMessage = "Could not verify the update. Refresh the plugin list and try again."
+        return
+      }
     }
     if (plugin.pluginId === root.installHandoffPluginId) {
       root.statusMessage = "Wait until " + plugin.pluginName + " finishes installing."
@@ -934,17 +945,57 @@ Item {
     }
     var action = root.pendingAction
     var plugin = root.pendingManagedPlugin
+    var localCommit = root.pendingUpdateLocalCommit
+    var remoteCommit = root.pendingUpdateRemoteCommit
     root.installConfirmOpen = false
     root.pendingManagedPlugin = null
     root.pendingAction = ""
-    if (!plugin || !MarketplaceModel.pluginIdIsSafe(plugin.pluginId)) return
-    root.pendingValidatedAction = action
-    root.pendingValidatedPluginId = plugin.pluginId
+    root.pendingUpdateLocalCommit = ""
+    root.pendingUpdateRemoteCommit = ""
+    if (!plugin || !MarketplaceModel.pluginIdIsSafe(plugin.pluginId)
+        || root.operationRunning || root.pendingValidatedOperation) return
+    if (action === "update" && !root.updateCommitPairIsValid(localCommit, remoteCommit)) {
+      root.statusMessage = "Could not verify the confirmed update. Refresh and try again."
+      return
+    }
+    root.pendingValidatedOperation = {
+      action: action,
+      pluginId: plugin.pluginId,
+      localCommit: localCommit,
+      remoteCommit: remoteCommit
+    }
     root.statusMessage = "Checking current plugin state…"
     root.refreshInstalled()
   }
 
-  function runManagementAction(action, plugin) {
+  function completeManagementValidation(code) {
+    var confirmed = root.pendingValidatedOperation
+    root.pendingValidatedOperation = null
+    if (!confirmed) return
+    if (code !== 0 || !root.installedRequestParsed) {
+      root.statusMessage = "Could not verify the current plugin state. Refresh and try again."
+      return
+    }
+    var plugin = root.installedPluginById(confirmed.pluginId)
+    if (!plugin) {
+      root.statusMessage = "The plugin is no longer installed. Refresh and try again."
+      return
+    }
+    Qt.callLater(function() {
+      root.runManagementAction(confirmed.action, plugin, confirmed.localCommit, confirmed.remoteCommit)
+    })
+  }
+
+  function runManagementAction(action, plugin, localCommit, remoteCommit) {
+    if (root.operationRunning || !root.installedRequestParsed) return
+    if ((action === "update" || action === "remove") && plugin.active) {
+      root.statusMessage = "Manage the active bar from the command line."
+      return
+    }
+    if (action === "update" && !root.updateCommitPairIsValid(localCommit, remoteCommit)) {
+      root.statusMessage = "Could not verify the confirmed update. Refresh and try again."
+      return
+    }
     root.managingPluginId = plugin.pluginId
     root.managingPluginName = plugin.pluginName
     root.managingAction = action
@@ -960,12 +1011,8 @@ Item {
     }
     else if (action === "disable") managementProc.command = ["omarchy", "plugin", "disable", plugin.pluginId]
     else if (action === "update") {
-      if (plugin.localCommit && plugin.remoteCommit) {
-        managementProc.command = ["bash", root.pluginDir + "/plugin-update-checked",
-          plugin.pluginId, plugin.localCommit, plugin.remoteCommit]
-      } else {
-        managementProc.command = ["omarchy", "plugin", "update", plugin.pluginId, "--yes"]
-      }
+      managementProc.command = ["bash", root.pluginDir + "/plugin-update-checked",
+        plugin.pluginId, localCommit, remoteCommit]
     }
     else if (action === "remove") {
       managementProc.command = ["bash", root.pluginDir + "/plugin-remove-checked", plugin.pluginId]
@@ -985,7 +1032,9 @@ Item {
     if (root.pendingAction === "enable")
       return "Enable " + plugin.pluginName + "?\n\nThis third-party plugin will run inside omarchy-shell."
     if (root.pendingAction === "update")
-      return "Update " + plugin.pluginName + " to the latest verified commit?\n\nFast-forward update will be applied automatically."
+      return "Update " + plugin.pluginName + "?\n\nVerified fast-forward: "
+        + MarketplaceModel.shortCommit(root.pendingUpdateLocalCommit) + " → "
+        + MarketplaceModel.shortCommit(root.pendingUpdateRemoteCommit)
     if (root.pendingAction === "remove")
       return "Remove " + plugin.pluginName + "?\n\nInstalled plugin directory will be deleted."
     return ""
@@ -1077,14 +1126,7 @@ Item {
     stdout: StdioCollector { id: installedStdout; waitForEnd: true }
     onExited: function(code) {
       if (code === 0) root.loadInstalled(installedStdout.text)
-      var act = root.pendingValidatedAction
-      var id = root.pendingValidatedPluginId
-      root.pendingValidatedAction = ""
-      root.pendingValidatedPluginId = ""
-      if (act && code === 0 && root.installedRequestParsed) {
-        var pl = root.installedPluginById(id)
-        if (pl) Qt.callLater(function() { root.runManagementAction(act, pl) })
-      }
+      root.completeManagementValidation(code)
     }
   }
 

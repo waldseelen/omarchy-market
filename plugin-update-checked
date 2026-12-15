@@ -56,7 +56,7 @@ worktree_status=$(git -C "$plugin_dir" status --porcelain --untracked-files=all 
   fail "could not recheck the plugin worktree"
 [[ -z $worktree_status ]] || fail "plugin worktree changed during the update"
 
-git -C "$plugin_dir" merge --ff-only FETCH_HEAD >/dev/null 2>&1 ||
+git -C "$plugin_dir" merge --ff-only "$expected_remote" >/dev/null 2>&1 ||
   fail "the checked update cannot be fast-forwarded"
 previous_commit=$(git -C "$plugin_dir" rev-parse ORIG_HEAD 2>/dev/null || true)
 merged_commit=$(git -C "$plugin_dir" rev-parse HEAD 2>/dev/null || true)
